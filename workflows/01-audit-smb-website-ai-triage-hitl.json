@@ -1,0 +1,1040 @@
+{
+  "name": "Audit SMB website, triage with Gemini, and gate HITL outreach",
+  "description": "Audits SMB sites via Sintro Pulse (20 checks), enforces domain+email idempotency, extracts structured Gemini 3 Flash triage + outreach copy with autoFix, returns HTTP 202, and gates Sintro Flow CRM sync behind 1-tap Telegram HITL approval.",
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "dlq-global-error-handler"
+  },
+  "tags": [
+    {
+      "name": "sintro"
+    },
+    {
+      "name": "outreach"
+    },
+    {
+      "name": "ai-triage"
+    },
+    {
+      "name": "hitl"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "ee178895-608c-4752-a91a-cdd53c0ea4fe",
+      "name": "Inbound SMB Audit Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "POST",
+        "path": "smb-audit-outreach",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "cf3fff54-9882-417c-a08e-c269e0d50cf4",
+      "name": "Validate & Normalize Payload",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        224,
+        96
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "val-res",
+              "name": "intake",
+              "value": "={{ (() => {\n  const raw = $json.body ?? $json ?? {};\n  const errors = [];\n  const REQUIRED_SCHEMA = {\n    type: \"object\",\n    properties: {\n      businessName: { type: \"string\", minLength: 2, description: \"Target SMB business name\" },\n      websiteUrl: { type: \"string\", pattern: \"^https?://\", description: \"Public website URL to audit\" },\n      email: { type: \"string\", pattern: \"^\\\\S+@\\\\S+\\\\.\\\\S+$\", description: \"Decision-maker email\" },\n      contactName: { type: \"string\", description: \"Optional contact person name\" },\n      vertical: { type: \"string\", description: \"SMB vertical (e.g. Dental Clinic, Veterinary, CPA Firm)\" },\n      city: { type: \"string\", description: \"City and state\" },\n      requireHitlApproval: { type: \"boolean\", description: \"Pause for 1-tap Telegram human approval before CRM dispatch\" }\n    },\n    required: [\"businessName\", \"websiteUrl\", \"email\"]\n  };\n  if (typeof raw.businessName !== \"string\" || raw.businessName.trim().length < 2) {\n    errors.push({ p: \"businessName\", m: \"Required string (min 2 chars)\", d: \"Target SMB business name\" });\n  }\n  if (typeof raw.websiteUrl !== \"string\" || !/^https?:\\/\\/[^\\s/$.?#].[^\\s]*$/i.test(raw.websiteUrl.trim())) {\n    errors.push({ p: \"websiteUrl\", m: \"Must be a valid http:// or https:// URL\", d: \"Public website URL to audit\" });\n  }\n  if (typeof raw.email !== \"string\" || !/^\\S+@\\S+\\.\\S+$/.test(raw.email.trim())) {\n    errors.push({ p: \"email\", m: \"Must be a valid email address\", d: \"Decision-maker email\" });\n  }\n  if (errors.length > 0) {\n    const details = {};\n    for (let i = 0; i < errors.length; i++) {\n      details[errors[i].p] = errors[i].m;\n    }\n    return {\n      valid: false,\n      validationError: \"Validation failed (\" + errors.length + \" issue(s))\",\n      details: details,\n      requiredSchema: REQUIRED_SCHEMA\n    };\n  }\n  const cleanUrl = raw.websiteUrl.trim();\n  const cleanEmail = raw.email.trim().toLowerCase();\n  const domain = cleanUrl.replace(/^https?:\\/\\/(www\\.)?/i, \"\").split(\"/\")[0].toLowerCase();\n  return {\n    valid: true,\n    validationError: \"\",\n    details: {},\n    requiredSchema: REQUIRED_SCHEMA,\n    businessName: raw.businessName.trim(),\n    websiteUrl: cleanUrl,\n    domain: domain,\n    email: cleanEmail,\n    contactName: (raw.contactName || \"Practice Owner\").toString().trim(),\n    vertical: (raw.vertical || \"Local SMB Service\").toString().trim(),\n    city: (raw.city || \"US\").toString().trim(),\n    requireHitlApproval: raw.requireHitlApproval !== false,\n    idempotencyKey: domain + \"::\" + cleanEmail\n  };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "df4a41b9-b27b-455a-9031-c3735336bfd8",
+      "name": "If Payload Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "check-valid",
+              "leftValue": "={{ $('Validate & Normalize Payload').item.json.intake.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "532cca1b-07a6-4d19-be5a-79249b318781",
+      "name": "Lookup Idempotency Key",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        400
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "kFiHjeYAKh8KLiMj",
+          "cachedResultName": "outreachIdempotencyLedger"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "idempotencyKey",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate & Normalize Payload').item.json.intake.idempotencyKey }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1,
+        "orderBy": false
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true,
+      "onError": "stopWorkflow"
+    },
+    {
+      "id": "55cd64d1-7add-4f7e-af97-da0505aadfa3",
+      "name": "If Already Processed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        944,
+        336
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "dup-check",
+              "leftValue": "={{ Boolean($json.idempotencyKey) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c7f61cc8-8adf-48fb-a301-aa1d65fbb416",
+      "name": "Return 409 Duplicate Conflict",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1168,
+        240
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"conflict\",\n  message: \"Lead domain and email combination was already audited and queued\",\n  idempotencyKey: $(\"Validate & Normalize Payload\").item.json.intake.idempotencyKey,\n  existingStatus: $json.status || \"PROCESSED\",\n  pulseScore: $json.pulseScore ?? 0\n}) }}",
+        "options": {
+          "responseCode": 409
+        }
+      }
+    },
+    {
+      "id": "1565f4be-96e2-4b24-9952-4ea9e3405786",
+      "name": "Audit Website via Sintro Pulse",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1168,
+        432
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://sintro-pulse-api:8010/api/v1/inspect-url",
+        "authentication": "none",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ { \"url\": $(\"Validate & Normalize Payload\").item.json.intake.websiteUrl } }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "7fcfdcf8-1646-4948-b833-f415e57eec84",
+      "name": "Triage SMB & Draft Pitch with Gemini",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        1424,
+        256
+      ],
+      "parameters": {
+        "promptType": "define",
+        "hasOutputParser": true,
+        "text": "=Analyze this SMB prospect and its live 20-check Sintro Pulse technical web audit.\n\nProspect Profile:\n- Business: {{ $('Validate & Normalize Payload').item.json.intake.businessName }}\n- Contact: {{ $('Validate & Normalize Payload').item.json.intake.contactName }} ({{ $('Validate & Normalize Payload').item.json.intake.email }})\n- Vertical: {{ $('Validate & Normalize Payload').item.json.intake.vertical }} in {{ $('Validate & Normalize Payload').item.json.intake.city }}\n- Website: {{ $('Validate & Normalize Payload').item.json.intake.websiteUrl }}\n\nLive Sintro Pulse Audit JSON:\n{{ JSON.stringify($('Audit Website via Sintro Pulse').item.json) }}\n\nInstructions:\n1. Classify into NO_WEBSITE (unreachable), DEFICIENT_WEBSITE (total_score < 70 or security/perf issues), or MISSING_BOOKING_ENGINE (solid base site but needs AI intake, instant scheduling, or automated follow-up).\n2. Extract 2-3 specific technical or conversion gaps grounded in the audit.\n3. Draft a concise, zero-fluff 4-line plain-text cold outreach email offering a 15-min diagnostic at https://cal.com/jimoralespestana/audit-intro-15.",
+        "messages": {
+          "messageValues": [
+            {
+              "type": "SystemMessagePromptTemplate",
+              "message": "You are a Principal B2B AI Automation Architect auditing SMB digital operations (dental, veterinary, accounting, and local service businesses). Never invent metrics not present in the Sintro Pulse JSON."
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 4000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "0e88884e-22c2-4171-90a1-dc61274479e0",
+      "name": "Gemini 3 Flash Triage Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1392,
+        480
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0.2,
+          "maxOutputTokens": 1500
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "0301aa25-5dde-4d8b-ae67-e93c16ba399a",
+      "name": "Structured Triage Verdict Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        1520,
+        480
+      ],
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\":\"object\",\"properties\":{\"scopeCategory\":{\"type\":\"string\",\"enum\":[\"NO_WEBSITE\",\"DEFICIENT_WEBSITE\",\"MISSING_BOOKING_ENGINE\"]},\"urgencyScore\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"topConversionGaps\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"executiveDiagnosis\":{\"type\":\"string\"},\"emailSubject\":{\"type\":\"string\"},\"emailPlainTextBody\":{\"type\":\"string\"}},\"required\":[\"scopeCategory\",\"urgencyScore\",\"topConversionGaps\",\"executiveDiagnosis\",\"emailSubject\",\"emailPlainTextBody\"]}",
+        "autoFix": true,
+        "customizeRetryPrompt": false
+      }
+    },
+    {
+      "id": "91da85b8-ba47-49ae-a637-8f79a3645a43",
+      "name": "Gemini Schema AutoFix Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1600,
+        688
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "dc2522a7-2b7a-4b4d-8cd3-eb90f5884a9c",
+      "name": "Record Audit in Idempotency Ledger",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1888,
+        176
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "kFiHjeYAKh8KLiMj",
+          "cachedResultName": "outreachIdempotencyLedger"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "idempotencyKey",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate & Normalize Payload').item.json.intake.idempotencyKey }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "idempotencyKey": "={{ $('Validate & Normalize Payload').item.json.intake.idempotencyKey }}",
+            "domain": "={{ $('Validate & Normalize Payload').item.json.intake.domain }}",
+            "businessName": "={{ $('Validate & Normalize Payload').item.json.intake.businessName }}",
+            "email": "={{ $('Validate & Normalize Payload').item.json.intake.email }}",
+            "pulseScore": "={{ Number($('Audit Website via Sintro Pulse').item.json.total_score ?? 0) }}",
+            "maturityTier": "={{ $('Audit Website via Sintro Pulse').item.json.maturity_tier ?? 'UNRATED' }}",
+            "scopeCategory": "={{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.scopeCategory }}",
+            "status": "={{ $('Validate & Normalize Payload').item.json.intake.requireHitlApproval ? 'AWAITING_HITL_APPROVAL' : 'AUTO_APPROVED' }}",
+            "auditSummary_object": "={{ JSON.stringify($('Triage SMB & Draft Pitch with Gemini').item.json.output) }}"
+          },
+          "schema": [
+            {
+              "id": "idempotencyKey",
+              "displayName": "idempotencyKey",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "domain",
+              "displayName": "domain",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "businessName",
+              "displayName": "businessName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pulseScore",
+              "displayName": "pulseScore",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "maturityTier",
+              "displayName": "maturityTier",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "scopeCategory",
+              "displayName": "scopeCategory",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "auditSummary_object",
+              "displayName": "auditSummary_object",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "3940f902-176b-4b3e-873c-82afd4d3d4af",
+      "name": "Return 202 Audit & Triage Payload",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2112,
+        128
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: $(\"Validate & Normalize Payload\").item.json.intake.requireHitlApproval ? \"awaiting_hitl_approval\" : \"dispatched_autonomous\",\n  idempotencyKey: $(\"Validate & Normalize Payload\").item.json.intake.idempotencyKey,\n  pulseScore: Number($(\"Audit Website via Sintro Pulse\").item.json.total_score ?? 0),\n  maturityTier: $(\"Audit Website via Sintro Pulse\").item.json.maturity_tier ?? \"UNRATED\",\n  triage: $(\"Triage SMB & Draft Pitch with Gemini\").item.json.output,\n  calcomDiagnosticUrl: \"https://cal.com/jimoralespestana/audit-intro-15\"\n}) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "c921584d-dcdc-4b2b-966a-596ffe332429",
+      "name": "If HITL Gate Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1248,
+        176
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "hitl-enabled",
+              "leftValue": "={{ $('Validate & Normalize Payload').item.json.intake.requireHitlApproval }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dfe396b9-ede5-4ecb-abf2-fe244d934936",
+      "name": "Request 1-Tap HITL Approval",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1472,
+        128
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "message": "=\ud83d\udee1\ufe0f <b>[n8n] {{ /(-demo\\.com|example\\.com)$/i.test($('Validate & Normalize Payload').item.json.intake.email) ? '\ud83e\uddea [TEST] ' : '' }}HITL Outreach Gate \u2014 {{ $('Validate & Normalize Payload').item.json.intake.businessName }}</b>\n\n\u2022 <b>Vertical:</b> {{ $('Validate & Normalize Payload').item.json.intake.vertical }} ({{ $('Validate & Normalize Payload').item.json.intake.city }})\n\u2022 <b>Recipient:</b> {{ $('Validate & Normalize Payload').item.json.intake.contactName }} &lt;{{ $('Validate & Normalize Payload').item.json.intake.email }}&gt;\n\u2022 <b>Pulse Score:</b> {{ $('Audit Website via Sintro Pulse').item.json.total_score ?? 0 }}/100 ({{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.scopeCategory }})\n\u2022 <b>Urgency:</b> {{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.urgencyScore }}/100\n\u2022 <b>Diagnosis:</b> {{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.executiveDiagnosis }}\n\n<b>Subject:</b> {{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.emailSubject }}\n<b>Draft:</b>\n{{ $('Triage SMB & Draft Pitch with Gemini').item.json.output.emailPlainTextBody }}",
+        "responseType": "approval",
+        "chatApproval": true,
+        "postDecisionBehavior": "showOutcome",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "\u2705 Approve & Sync CRM",
+            "disapproveLabel": "\u274c Hold Outreach"
+          }
+        },
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "id": "51eef98d-4f5c-4c91-b910-2d756587efe9",
+      "name": "If Operator Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1696,
+        128
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "approved-check",
+              "leftValue": "={{ Boolean($json.data?.approved) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "d4c7e3a5-66cf-4da2-af8b-e7169fa313bf",
+      "name": "Sync Qualified Lead to Sintro Flow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1920,
+        128
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://sintro-flow-api:8080/api/v1/leads/ingest",
+        "authentication": "none",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"sourceProperty\": \"sintrogroup.cloud\",\n  \"submission\": {\n    \"email\": $(\"Validate & Normalize Payload\").item.json.intake.email,\n    \"fullName\": $(\"Validate & Normalize Payload\").item.json.intake.contactName,\n    \"company\": $(\"Validate & Normalize Payload\").item.json.intake.businessName,\n    \"websiteUrl\": $(\"Validate & Normalize Payload\").item.json.intake.websiteUrl,\n    \"role\": \"Owner / Managing Partner\",\n    \"locale\": \"en\",\n    \"revenueBand\": \"smb_qualified\",\n    \"investmentConfirmed\": \"YES\"\n  },\n  \"decision\": {\n    \"qualified\": true,\n    \"qualificationScore\": $(\"Triage SMB & Draft Pitch with Gemini\").item.json.output.urgencyScore\n  },\n  \"attribution\": {\n    \"landing_url\": $(\"Validate & Normalize Payload\").item.json.intake.websiteUrl,\n    \"bridge_domain\": \"n8n.juanignaciomorales.com\"\n  }\n} }}",
+        "options": {
+          "timeout": 12000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "291ee646-f388-4ba1-9dda-763713652fed",
+      "name": "Activate Sequence in State Table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2144,
+        128
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "9dAvpAia8gAwo3y3",
+          "cachedResultName": "outreachSequenceState"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "leadEmail",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate & Normalize Payload').item.json.intake.email }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "leadEmail": "={{ $('Validate & Normalize Payload').item.json.intake.email }}",
+            "businessName": "={{ $('Validate & Normalize Payload').item.json.intake.businessName }}",
+            "sequenceStatus": "OUTREACH_ACTIVE",
+            "lastIntent": "INITIAL_AUDIT_DISPATCHED",
+            "calcomBookingUrl": "={{ 'https://cal.com/jimoralespestana/audit-intro-15?email=' + encodeURIComponent($('Validate & Normalize Payload').item.json.intake.email) + '&name=' + encodeURIComponent($('Validate & Normalize Payload').item.json.intake.contactName) }}",
+            "followupsCancelled": false,
+            "lastEvent_object": "={{ JSON.stringify({ pulseScore: $('Audit Website via Sintro Pulse').item.json.total_score ?? 0, scope: $('Triage SMB & Draft Pitch with Gemini').item.json.output.scopeCategory, dispatchedAt: $now.toISO() }) }}"
+          },
+          "schema": [
+            {
+              "id": "leadEmail",
+              "displayName": "leadEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "businessName",
+              "displayName": "businessName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sequenceStatus",
+              "displayName": "sequenceStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "lastIntent",
+              "displayName": "lastIntent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "calcomBookingUrl",
+              "displayName": "calcomBookingUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "followupsCancelled",
+              "displayName": "followupsCancelled",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "lastEvent_object",
+              "displayName": "lastEvent_object",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "a1a1223f-67da-4303-b4ec-662d9632cc29",
+      "name": "Mark Outreach Held by Operator",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        320
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "kFiHjeYAKh8KLiMj",
+          "cachedResultName": "outreachIdempotencyLedger"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "idempotencyKey",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate & Normalize Payload').item.json.intake.idempotencyKey }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "idempotencyKey": "={{ $('Validate & Normalize Payload').item.json.intake.idempotencyKey }}",
+            "status": "HELD_BY_OPERATOR"
+          },
+          "schema": [
+            {
+              "id": "idempotencyKey",
+              "displayName": "idempotencyKey",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "c501cc0b-44a9-40ca-9f99-9f250aa2c6f3",
+      "name": "Return 5xx Upstream Failure",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2112,
+        576
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"upstream_execution_error\",\n  message: $json.error?.message || $json.message || \"Upstream dependency failed after retries\",\n  retryable: true\n}) }}",
+        "options": {
+          "responseCode": "={{ (() => {\n  const msg = ($json.error?.message || $json.message || \"\").toLowerCase();\n  if (msg.indexOf(\"429\") !== -1 || msg.indexOf(\"rate\") !== -1) return 429;\n  if (msg.indexOf(\"timeout\") !== -1 || msg.indexOf(\"timed out\") !== -1) return 504;\n  return 502;\n})() }}"
+        }
+      }
+    },
+    {
+      "id": "dde8f302-2ae5-4546-831c-63f587a87a8c",
+      "name": "Return 400 Validation Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        832,
+        192
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"validation_error\",\n  message: $(\"Validate & Normalize Payload\").item.json.intake.validationError,\n  details: $(\"Validate & Normalize Payload\").item.json.intake.details,\n  request_schema: $(\"Validate & Normalize Payload\").item.json.intake.requiredSchema\n}) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Inbound SMB Audit Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize Payload": {
+      "main": [
+        [
+          {
+            "node": "If Payload Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Payload Valid": {
+      "main": [
+        [
+          {
+            "node": "Lookup Idempotency Key",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 400 Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup Idempotency Key": {
+      "main": [
+        [
+          {
+            "node": "If Already Processed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "If Already Processed": {
+      "main": [
+        [
+          {
+            "node": "Return 409 Duplicate Conflict",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Audit Website via Sintro Pulse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Audit Website via Sintro Pulse": {
+      "main": [
+        [
+          {
+            "node": "Triage SMB & Draft Pitch with Gemini",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Upstream Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Triage SMB & Draft Pitch with Gemini": {
+      "main": [
+        [
+          {
+            "node": "Record Audit in Idempotency Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Upstream Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 3 Flash Triage Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Triage SMB & Draft Pitch with Gemini",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Triage Verdict Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Triage SMB & Draft Pitch with Gemini",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Schema AutoFix Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Structured Triage Verdict Parser",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Audit in Idempotency Ledger": {
+      "main": [
+        [
+          {
+            "node": "Return 202 Audit & Triage Payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Upstream Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return 202 Audit & Triage Payload": {
+      "main": [
+        [
+          {
+            "node": "If HITL Gate Enabled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If HITL Gate Enabled": {
+      "main": [
+        [
+          {
+            "node": "Request 1-Tap HITL Approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Qualified Lead to Sintro Flow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request 1-Tap HITL Approval": {
+      "main": [
+        [
+          {
+            "node": "If Operator Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Operator Approved": {
+      "main": [
+        [
+          {
+            "node": "Sync Qualified Lead to Sintro Flow",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Outreach Held by Operator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Qualified Lead to Sintro Flow": {
+      "main": [
+        [
+          {
+            "node": "Activate Sequence in State Table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "nodeGroups": [
+    {
+      "id": "9d88bfee-5d8d-416b-96ac-f51bf7a31aaf",
+      "name": "Idempotency, Pulse Audit & Gemini Triage",
+      "nodeNames": [
+        "Lookup Idempotency Key",
+        "If Already Processed",
+        "Return 409 Duplicate Conflict",
+        "Audit Website via Sintro Pulse",
+        "Triage SMB & Draft Pitch with Gemini",
+        "Gemini 3 Flash Triage Model",
+        "Gemini Schema AutoFix Model",
+        "Structured Triage Verdict Parser",
+        "Record Audit in Idempotency Ledger",
+        "Return 5xx Upstream Failure",
+        "Return 202 Audit & Triage Payload"
+      ],
+      "description": "Deduplicates requests, runs 20-check Sintro Pulse audit + Gemini triage, and returns HTTP 202"
+    },
+    {
+      "id": "c8f4769c-8d80-4b69-bd85-c49ef6fc2963",
+      "name": "HITL Gate & CRM Dual-Write",
+      "nodeNames": [
+        "If HITL Gate Enabled",
+        "Request 1-Tap HITL Approval",
+        "If Operator Approved",
+        "Sync Qualified Lead to Sintro Flow",
+        "Activate Sequence in State Table",
+        "Mark Outreach Held by Operator"
+      ],
+      "description": "Gates outbound CRM sync behind 1-tap Telegram approval and activates sequence state"
+    }
+  ]
+}

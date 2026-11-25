@@ -1,0 +1,1051 @@
+{
+  "name": "Classify inbound reply or Cal.com booking and halt outreach sequence",
+  "description": "Routes inbound prospect replies, demo CTA clicks, and Cal.com bookings: halts pending follow-ups in outreachSequenceState, classifies reply intent with Gemini Text Classifier, dual-writes to Sintro Flow, and alerts closer on Telegram.",
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "dlq-global-error-handler"
+  },
+  "tags": [
+    {
+      "name": "sintro"
+    },
+    {
+      "name": "outreach"
+    },
+    {
+      "name": "reply-classifier"
+    },
+    {
+      "name": "calcom"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "beb37ea5-c84f-4800-b200-59c47b0e0e54",
+      "name": "Inbound Reply & Booking Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "POST",
+        "path": "omnichannel-reply-calcom",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "b685a89b-019c-4eda-bb35-e3245534ddd9",
+      "name": "Validate Event Envelope",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        224,
+        96
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ev-res",
+              "name": "event",
+              "value": "={{ (() => {\n  const raw = $json.body ?? $json ?? {};\n  const errors = [];\n  const allowedEvents = [\"EMAIL_REPLY\", \"CALCOM_BOOKING\", \"DEMO_CTA_CLICK\"];\n  const REQUIRED_SCHEMA = {\n    type: \"object\",\n    properties: {\n      eventType: { type: \"string\", enum: allowedEvents, description: \"Inbound event discriminator\" },\n      leadEmail: { type: \"string\", pattern: \"^\\\\S+@\\\\S+\\\\.\\\\S+$\", description: \"Prospect email\" },\n      businessName: { type: \"string\", description: \"Prospect business name\" },\n      contactName: { type: \"string\", description: \"Prospect contact name\" },\n      messageText: { type: \"string\", description: \"Reply text (required for EMAIL_REPLY)\" },\n      bookingStartTime: { type: \"string\", description: \"ISO timestamp when eventType is CALCOM_BOOKING\" }\n    },\n    required: [\"eventType\", \"leadEmail\"]\n  };\n  const ev = (raw.eventType || \"\").toString().trim().toUpperCase();\n  if (allowedEvents.indexOf(ev) === -1) {\n    errors.push({ p: \"eventType\", m: \"Must be one of EMAIL_REPLY, CALCOM_BOOKING, DEMO_CTA_CLICK\" });\n  }\n  if (typeof raw.leadEmail !== \"string\" || !/^\\S+@\\S+\\.\\S+$/.test(raw.leadEmail.trim())) {\n    errors.push({ p: \"leadEmail\", m: \"Valid prospect email is required\" });\n  }\n  if (ev === \"EMAIL_REPLY\" && (typeof raw.messageText !== \"string\" || raw.messageText.trim().length < 2)) {\n    errors.push({ p: \"messageText\", m: \"messageText is required when eventType is EMAIL_REPLY\" });\n  }\n  if (errors.length > 0) {\n    const details = {};\n    for (let i = 0; i < errors.length; i++) {\n      details[errors[i].p] = errors[i].m;\n    }\n    return {\n      valid: false,\n      validationError: \"Validation failed (\" + errors.length + \" issue(s))\",\n      details: details,\n      requiredSchema: REQUIRED_SCHEMA\n    };\n  }\n  return {\n    valid: true,\n    validationError: \"\",\n    details: {},\n    requiredSchema: REQUIRED_SCHEMA,\n    eventType: ev,\n    leadEmail: raw.leadEmail.trim().toLowerCase(),\n    businessName: (raw.businessName || \"SMB Prospect\").toString().trim(),\n    contactName: (raw.contactName || \"Decision Maker\").toString().trim(),\n    messageText: (raw.messageText || (ev === \"DEMO_CTA_CLICK\" ? \"Prospect clicked Book Diagnostic CTA inside interactive demo.\" : \"Booked meeting on Cal.com\")).toString().trim(),\n    bookingStartTime: (raw.bookingStartTime || \"\").toString().trim()\n  };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ae4cbfbf-721e-4adf-8e95-f41ce7381b3a",
+      "name": "If Event Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ev-valid",
+              "leftValue": "={{ $('Validate Event Envelope').item.json.event.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "8d863092-3591-4aba-9ebd-0d4c88e5a048",
+      "name": "Route Booking vs Reply",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.5,
+      "position": [
+        720,
+        416
+      ],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "renameOutput": true,
+              "outputKey": "Cal.com Booking",
+              "conditions": {
+                "options": {
+                  "caseSensitive": false,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "is-calcom",
+                    "leftValue": "={{ $('Validate Event Envelope').item.json.event.eventType }}",
+                    "rightValue": "CALCOM_BOOKING",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Reply or CTA Signal"
+        }
+      }
+    },
+    {
+      "id": "d87583ae-cac0-4910-9705-12f3c22c21ae",
+      "name": "Shape Booking Halt Decision",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1296,
+        128
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "b1",
+              "name": "intentCategory",
+              "value": "MEETING_BOOKED",
+              "type": "string"
+            },
+            {
+              "id": "b2",
+              "name": "nextSequenceStatus",
+              "value": "CANCELLED_BY_BOOKING",
+              "type": "string"
+            },
+            {
+              "id": "b3",
+              "name": "followupsCancelled",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "b4",
+              "name": "notifyCloser",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "b5",
+              "name": "recommendedNextAction",
+              "value": "={{ 'Prepare diagnostic dossier before scheduled call (' + ($('Validate Event Envelope').item.json.event.bookingStartTime || 'see Cal.com') + ')' }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b537d1d2-03e5-46d0-882d-e68c967bd9f9",
+      "name": "Normalize Triage Decision",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1520,
+        576
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "c1",
+              "name": "intentCategory",
+              "value": "={{ $json.intentCategory || \"QUESTION\" }}",
+              "type": "string"
+            },
+            {
+              "id": "c2",
+              "name": "nextSequenceStatus",
+              "value": "={{ $json.nextSequenceStatus || \"PAUSED_FOR_HUMAN_ANSWER\" }}",
+              "type": "string"
+            },
+            {
+              "id": "c3",
+              "name": "followupsCancelled",
+              "value": "={{ Boolean($json.followupsCancelled ?? true) }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c4",
+              "name": "notifyCloser",
+              "value": "={{ Boolean($json.notifyCloser ?? true) }}",
+              "type": "boolean"
+            },
+            {
+              "id": "c5",
+              "name": "recommendedNextAction",
+              "value": "={{ $json.recommendedNextAction || \"Review manually\" }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "817d68bb-4880-4965-bdbe-111ae1c3375e",
+      "name": "Classify Prospect Reply Intent",
+      "type": "@n8n/n8n-nodes-langchain.textClassifier",
+      "typeVersion": 1.1,
+      "position": [
+        944,
+        704
+      ],
+      "parameters": {
+        "inputText": "={{ $('Validate Event Envelope').item.json.event.messageText }}",
+        "categories": {
+          "categories": [
+            {
+              "category": "interested",
+              "description": "Prospect expresses interest in booking a call, viewing the prototype/audit, discussing pricing, or clicked the booking CTA."
+            },
+            {
+              "category": "question",
+              "description": "Prospect asks a specific technical, scope, security, or integration question before committing to a meeting."
+            },
+            {
+              "category": "objection",
+              "description": "Prospect raises timing, budget, or current-provider hesitation without requesting removal from list."
+            },
+            {
+              "category": "unsubscribe",
+              "description": "Prospect explicitly asks to stop outreach, unsubscribe, remove their email, or declines permanently."
+            }
+          ]
+        },
+        "options": {
+          "multiClass": false,
+          "fallback": "other",
+          "enableAutoFixing": true
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 3000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "6e3a33c8-7012-4ee3-9024-ba038d3e1146",
+      "name": "Gemini 3 Flash Intent Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        1024,
+        1056
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "3dc679a6-cbf6-4fea-8701-c2e0646a3393",
+      "name": "Shape Interested State",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1296,
+        320
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "i1",
+              "name": "intentCategory",
+              "value": "INTERESTED",
+              "type": "string"
+            },
+            {
+              "id": "i2",
+              "name": "nextSequenceStatus",
+              "value": "CANCELLED_BY_REPLY",
+              "type": "string"
+            },
+            {
+              "id": "i3",
+              "name": "followupsCancelled",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "i4",
+              "name": "notifyCloser",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "i5",
+              "name": "recommendedNextAction",
+              "value": "Send personal confirmation with https://cal.com/jimoralespestana/audit-intro-15",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "c14ab539-a6e5-4593-85c9-34947999bcbb",
+      "name": "Return 502 AI Classifier Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1296,
+        1088
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"ai_classifier_error\",\n  message: $json.error?.message || $json.message || \"AI intent classification failed after retries\",\n  retryable: true\n}) }}",
+        "options": {
+          "responseCode": "={{ (($json.error?.message || $json.message || \"\").toLowerCase().indexOf(\"429\") !== -1 ? 429 : 502) }}"
+        }
+      }
+    },
+    {
+      "id": "d3ab66d0-bc96-40e3-aebb-61ab58d947a9",
+      "name": "Return 400 Invalid Event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        832,
+        192
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"validation_error\",\n  message: $(\"Validate Event Envelope\").item.json.event.validationError,\n  details: $(\"Validate Event Envelope\").item.json.event.details,\n  request_schema: $(\"Validate Event Envelope\").item.json.event.requiredSchema\n}) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "af4ecc5f-e77f-4e0f-94b5-7ea25339e117",
+      "name": "Shape Question State",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1296,
+        512
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "q1",
+              "name": "intentCategory",
+              "value": "QUESTION",
+              "type": "string"
+            },
+            {
+              "id": "q2",
+              "name": "nextSequenceStatus",
+              "value": "PAUSED_FOR_HUMAN_ANSWER",
+              "type": "string"
+            },
+            {
+              "id": "q3",
+              "name": "followupsCancelled",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "q4",
+              "name": "notifyCloser",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "q5",
+              "name": "recommendedNextAction",
+              "value": "Reply directly to prospect question and share Cal.com link",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "1cce07a2-f458-4486-9a6a-dd671ea407bb",
+      "name": "Shape Objection State",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1296,
+        704
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "o1",
+              "name": "intentCategory",
+              "value": "OBJECTION",
+              "type": "string"
+            },
+            {
+              "id": "o2",
+              "name": "nextSequenceStatus",
+              "value": "PAUSED_OBJECTION_REVIEW",
+              "type": "string"
+            },
+            {
+              "id": "o3",
+              "name": "followupsCancelled",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "o4",
+              "name": "notifyCloser",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "o5",
+              "name": "recommendedNextAction",
+              "value": "Move to 90-day nurture cohort without automated follow-ups",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "cc083d1a-82a7-4f4d-9668-0310c639a1bb",
+      "name": "Shape Unsubscribe Suppression",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1296,
+        896
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "u1",
+              "name": "intentCategory",
+              "value": "UNSUBSCRIBE",
+              "type": "string"
+            },
+            {
+              "id": "u2",
+              "name": "nextSequenceStatus",
+              "value": "SUPPRESSED_DO_NOT_CONTACT",
+              "type": "string"
+            },
+            {
+              "id": "u3",
+              "name": "followupsCancelled",
+              "value": true,
+              "type": "boolean"
+            },
+            {
+              "id": "u4",
+              "name": "notifyCloser",
+              "value": false,
+              "type": "boolean"
+            },
+            {
+              "id": "u5",
+              "name": "recommendedNextAction",
+              "value": "Hard suppression enforced; zero future outbound touches permitted",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9237baba-9c30-442c-9b1a-5d7db68237ce",
+      "name": "Halt Follow-Ups in Sequence Table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1248,
+        320
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "9dAvpAia8gAwo3y3",
+          "cachedResultName": "outreachSequenceState"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "leadEmail",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate Event Envelope').item.json.event.leadEmail }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "leadEmail": "={{ $('Validate Event Envelope').item.json.event.leadEmail }}",
+            "businessName": "={{ $('Validate Event Envelope').item.json.event.businessName }}",
+            "sequenceStatus": "={{ $('Normalize Triage Decision').item.json.nextSequenceStatus }}",
+            "lastIntent": "={{ $('Normalize Triage Decision').item.json.intentCategory }}",
+            "calcomBookingUrl": "={{ 'https://cal.com/jimoralespestana/audit-intro-15?email=' + encodeURIComponent($('Validate Event Envelope').item.json.event.leadEmail) }}",
+            "followupsCancelled": "={{ $('Normalize Triage Decision').item.json.followupsCancelled }}",
+            "lastEvent_object": "={{ JSON.stringify({ eventType: $('Validate Event Envelope').item.json.event.eventType, messageText: $('Validate Event Envelope').item.json.event.messageText, updatedAt: $now.toISO() }) }}"
+          },
+          "schema": [
+            {
+              "id": "leadEmail",
+              "displayName": "leadEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "businessName",
+              "displayName": "businessName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sequenceStatus",
+              "displayName": "sequenceStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "lastIntent",
+              "displayName": "lastIntent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "calcomBookingUrl",
+              "displayName": "calcomBookingUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "followupsCancelled",
+              "displayName": "followupsCancelled",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "boolean",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "lastEvent_object",
+              "displayName": "lastEvent_object",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "ef5948d6-dbae-49b2-ba89-266a777933ec",
+      "name": "Sync Intent Touchpoint to Sintro Flow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1472,
+        256
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://sintro-flow-api:8080/api/v1/leads/ingest",
+        "authentication": "none",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"sourceProperty\": \"sintrogroup.cloud\",\n  \"submission\": {\n    \"email\": $(\"Validate Event Envelope\").item.json.event.leadEmail,\n    \"fullName\": $(\"Validate Event Envelope\").item.json.event.contactName,\n    \"company\": $(\"Validate Event Envelope\").item.json.event.businessName,\n    \"role\": \"Decision Maker\",\n    \"locale\": \"en\",\n    \"investmentConfirmed\": ($(\"Normalize Triage Decision\").item.json.notifyCloser ? \"YES\" : \"NO\")\n  },\n  \"decision\": {\n    \"qualified\": $(\"Normalize Triage Decision\").item.json.notifyCloser,\n    \"qualificationScore\": ($(\"Normalize Triage Decision\").item.json.intentCategory === \"MEETING_BOOKED\" ? 98 : ($(\"Normalize Triage Decision\").item.json.intentCategory === \"INTERESTED\" ? 90 : 40))\n  },\n  \"attribution\": {\n    \"bridge_domain\": \"n8n.juanignaciomorales.com\"\n  }\n} }}",
+        "options": {
+          "timeout": 12000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "4286d7d4-76f7-4b8a-8356-1e11aea407c1",
+      "name": "If Hot-Lead Alert Needed",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1696,
+        208
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "notify-check",
+              "leftValue": "={{ $('Normalize Triage Decision').item.json.notifyCloser }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9b3d6b26-e828-4583-a2e7-d4a9fae46877",
+      "name": "Send Hot-Lead Alert to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1920,
+        128
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "=\ud83d\udd25 <b>[n8n] {{ /(-demo\\.com|example\\.com)$/i.test($('Validate Event Envelope').item.json.event.leadEmail) ? '\ud83e\uddea [TEST] ' : '' }}Hot-Lead Signal \u2014 {{ $('Normalize Triage Decision').item.json.intentCategory }}</b>\n\n\u2022 <b>Business:</b> {{ $('Validate Event Envelope').item.json.event.businessName }}\n\u2022 <b>Contact:</b> {{ $('Validate Event Envelope').item.json.event.contactName }} &lt;{{ $('Validate Event Envelope').item.json.event.leadEmail }}&gt;\n\u2022 <b>Sequence State:</b> <code>{{ $('Normalize Triage Decision').item.json.nextSequenceStatus }}</code> (Follow-ups halted \u2705)\n\u2022 <b>Message / Signal:</b> {{ $('Validate Event Envelope').item.json.event.messageText }}\n\u2022 <b>Next Action:</b> {{ $('Normalize Triage Decision').item.json.recommendedNextAction }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "id": "4256845b-dcc6-47f5-b130-ccae536ee6ab",
+      "name": "Return 200 Sequence Updated",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2144,
+        208
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: \"processed\",\n  leadEmail: $(\"Validate Event Envelope\").item.json.event.leadEmail,\n  intentCategory: $(\"Normalize Triage Decision\").item.json.intentCategory,\n  sequenceStatus: $(\"Normalize Triage Decision\").item.json.nextSequenceStatus,\n  followupsCancelled: $(\"Normalize Triage Decision\").item.json.followupsCancelled,\n  hotLeadAlertDispatched: $(\"Normalize Triage Decision\").item.json.notifyCloser\n}) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "3d9b9447-989a-483e-9355-931180f568a9",
+      "name": "Return 5xx Downstream Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1696,
+        416
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"upstream_execution_error\",\n  message: $json.error?.message || $json.message || \"Failed to update sequence state or CRM\",\n  retryable: true\n}) }}",
+        "options": {
+          "responseCode": "={{ (() => {\n  const msg = ($json.error?.message || $json.message || \"\").toLowerCase();\n  if (msg.indexOf(\"429\") !== -1 || msg.indexOf(\"rate\") !== -1) return 429;\n  if (msg.indexOf(\"timeout\") !== -1) return 504;\n  return 502;\n})() }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Inbound Reply & Booking Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Event Envelope",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Event Envelope": {
+      "main": [
+        [
+          {
+            "node": "If Event Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Event Valid": {
+      "main": [
+        [
+          {
+            "node": "Route Booking vs Reply",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 400 Invalid Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route Booking vs Reply": {
+      "main": [
+        [
+          {
+            "node": "Shape Booking Halt Decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Classify Prospect Reply Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Booking Halt Decision": {
+      "main": [
+        [
+          {
+            "node": "Normalize Triage Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Triage Decision": {
+      "main": [
+        [
+          {
+            "node": "Halt Follow-Ups in Sequence Table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Prospect Reply Intent": {
+      "main": [
+        [
+          {
+            "node": "Shape Interested State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shape Question State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shape Objection State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shape Unsubscribe Suppression",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Shape Question State",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 502 AI Classifier Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 3 Flash Intent Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Classify Prospect Reply Intent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Interested State": {
+      "main": [
+        [
+          {
+            "node": "Normalize Triage Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Question State": {
+      "main": [
+        [
+          {
+            "node": "Normalize Triage Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Objection State": {
+      "main": [
+        [
+          {
+            "node": "Normalize Triage Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Shape Unsubscribe Suppression": {
+      "main": [
+        [
+          {
+            "node": "Normalize Triage Decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Halt Follow-Ups in Sequence Table": {
+      "main": [
+        [
+          {
+            "node": "Sync Intent Touchpoint to Sintro Flow",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Downstream Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Intent Touchpoint to Sintro Flow": {
+      "main": [
+        [
+          {
+            "node": "If Hot-Lead Alert Needed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Downstream Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Hot-Lead Alert Needed": {
+      "main": [
+        [
+          {
+            "node": "Send Hot-Lead Alert to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 200 Sequence Updated",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Hot-Lead Alert to Telegram": {
+      "main": [
+        [
+          {
+            "node": "Return 200 Sequence Updated",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "nodeGroups": [
+    {
+      "id": "448e299e-f952-4bce-b723-8fbf4c67d220",
+      "name": "Route & Classify Intent",
+      "nodeNames": [
+        "Route Booking vs Reply",
+        "Shape Booking Halt Decision",
+        "Classify Prospect Reply Intent",
+        "Gemini 3 Flash Intent Model",
+        "Return 502 AI Classifier Error",
+        "Shape Interested State",
+        "Shape Question State",
+        "Shape Objection State",
+        "Shape Unsubscribe Suppression",
+        "Normalize Triage Decision"
+      ],
+      "description": "Routes Cal.com bookings deterministically and classifies reply intent with Gemini"
+    },
+    {
+      "id": "8a885f6e-3f9d-4962-a0eb-d9cbaba6f738",
+      "name": "Halt Sequence, Sync CRM & Alert",
+      "nodeNames": [
+        "Halt Follow-Ups in Sequence Table",
+        "Sync Intent Touchpoint to Sintro Flow",
+        "If Hot-Lead Alert Needed",
+        "Send Hot-Lead Alert to Telegram",
+        "Return 200 Sequence Updated",
+        "Return 5xx Downstream Error"
+      ],
+      "description": "Cancels pending follow-ups, dual-writes to Sintro Flow, and alerts closer on Telegram"
+    }
+  ]
+}

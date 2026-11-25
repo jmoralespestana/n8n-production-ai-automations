@@ -1,0 +1,128 @@
+{
+  "id": "dlq-global-error-handler",
+  "name": "Capture failed workflow execution in DLQ and alert ops",
+  "description": "Centralized Dead-Letter Queue (DLQ) handler for unattended Sintro production workflows. Persists uncaught execution crashes into workflowDeadLetterQueue for replay and alerts engineering ops on Telegram.",
+  "settings": {
+    "executionOrder": "v1",
+    "availableInMCP": true
+  },
+  "tags": [
+    {
+      "name": "sintro"
+    },
+    {
+      "name": "dlq"
+    },
+    {
+      "name": "error-handling"
+    },
+    {
+      "name": "ops"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "138b60ff-6587-4428-9f2c-4c81ec044c20",
+      "name": "On Uncaught Workflow Failure",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "15a7bb4a-e70a-40bf-a30f-8a2bd4274143",
+      "name": "Record Failure in DLQ Table",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        224,
+        0
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_DLQ_DATA_TABLE_ID",
+          "cachedResultName": "workflowDeadLetterQueue"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "workflowName": "={{ $('On Uncaught Workflow Failure').item.json.workflow?.name ?? 'unknown_workflow' }}",
+            "executionId": "={{ ($('On Uncaught Workflow Failure').item.json.execution?.id ?? 'unknown') + '' }}",
+            "failedNode": "={{ $('On Uncaught Workflow Failure').item.json.execution?.lastNodeExecuted ?? 'unknown_node' }}",
+            "errorMessage": "={{ $('On Uncaught Workflow Failure').item.json.execution?.error?.message ?? 'Unhandled workflow exception' }}",
+            "payload_object": "={{ JSON.stringify($('On Uncaught Workflow Failure').item.json) }}",
+            "replayStatus": "PENDING_TRIAGE"
+          }
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "abbd97e9-ac2a-4123-99a3-2a73411b177c",
+      "name": "Alert Ops on Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        448,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "=\ud83d\udea8 <b>n8n Dead-Letter Alert (DLQ #{{ $json.id }})</b>\n\n\u2022 <b>Workflow:</b> {{ $('On Uncaught Workflow Failure').item.json.workflow?.name ?? 'Unknown' }}\n\u2022 <b>Failed Node:</b> <code>{{ $('On Uncaught Workflow Failure').item.json.execution?.lastNodeExecuted ?? 'N/A' }}</code>\n\u2022 <b>Execution ID:</b> <code>{{ $('On Uncaught Workflow Failure').item.json.execution?.id ?? 'N/A' }}</code>\n\u2022 <b>Error:</b> {{ $('On Uncaught Workflow Failure').item.json.execution?.error?.message ?? 'Unknown error' }}\n\u2022 <b>Execution URL:</b> {{ $('On Uncaught Workflow Failure').item.json.execution?.url ?? 'https://n8n.example.com' }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Telegram Ops Bot"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On Uncaught Workflow Failure": {
+      "main": [
+        [
+          {
+            "node": "Record Failure in DLQ Table",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Failure in DLQ Table": {
+      "main": [
+        [
+          {
+            "node": "Alert Ops on Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "nodeGroups": []
+}
