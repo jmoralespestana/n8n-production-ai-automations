@@ -3,7 +3,9 @@
   "description": "Persists real-time ERP delivery soft-reservations, inbound supply-line holds, card payment confirmations, and truck dispatches from Apex Industrial Supply (:8095) into apexDeliveryLedger and alerts Ops.",
   "settings": {
     "executionOrder": "v1",
-    "errorWorkflow": "dlq-global-error-handler"
+    "errorWorkflow": "dlq-global-error-handler",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
   },
   "tags": [
     {
