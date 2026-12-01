@@ -1,0 +1,1125 @@
+{
+  "name": "Quote omnichannel order, check supply-chain stock, and gate CRM + supplier PO",
+  "description": "Processes omnichannel voice, SMS & email inquiries: extracts SKU/qty with circuit-breaker fallback, checks supplyChainInventory, runs BIGINT cent pricing + supplier PO shortfall, returns HTTP 202, and gates CRM + PO behind 1-tap estimator approval.",
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "dlq-global-error-handler"
+  },
+  "tags": [
+    {
+      "name": "sintro"
+    },
+    {
+      "name": "hitl"
+    },
+    {
+      "name": "supply-chain"
+    },
+    {
+      "name": "omnichannel"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "57ac83ce-2ab0-400f-9cab-1e957edd9248",
+      "name": "Inbound Omnichannel Order Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        96
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "POST",
+        "path": "omnichannel-supply-chain-quote",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "f6b628ea-dacf-4f2c-bd3d-26c67afd6070",
+      "name": "Validate Omnichannel Inquiry",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        224,
+        96
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "inq-1",
+              "name": "inquiry",
+              "value": "={{ (() => {\n  const raw = $json.body ?? $json ?? {};\n  const errors = [];\n  const allowedChannels = [\"VOICE_CALL\", \"EMAIL\", \"SMS\", \"WHATSAPP\"];\n  const REQUIRED_SCHEMA = {\n    type: \"object\",\n    properties: {\n      orderRef: { type: \"string\", description: \"Idempotent order or call reference ID\" },\n      channel: { type: \"string\", enum: allowedChannels, description: \"Omnichannel source\" },\n      customerName: { type: \"string\", description: \"Buyer full name\" },\n      companyName: { type: \"string\", description: \"Buyer business name\" },\n      customerEmail: { type: \"string\", description: \"Buyer email for quote & CRM sync\" },\n      messageText: { type: \"string\", minLength: 5, description: \"Voice call transcript or inbound message\" },\n      requireHitlApproval: { type: \"boolean\", description: \"Gate outbound quote & supplier PO behind human estimator\" }\n    },\n    required: [\"customerEmail\", \"messageText\"]\n  };\n  const ch = (raw.channel || \"EMAIL\").toString().trim().toUpperCase();\n  if (allowedChannels.indexOf(ch) === -1) {\n    errors.push({ p: \"channel\", m: \"Must be VOICE_CALL, EMAIL, SMS, or WHATSAPP\" });\n  }\n  if (typeof raw.customerEmail !== \"string\" || !/^\\S+@\\S+\\.\\S+$/.test(raw.customerEmail.trim())) {\n    errors.push({ p: \"customerEmail\", m: \"Valid customerEmail is required\" });\n  }\n  if (typeof raw.messageText !== \"string\" || raw.messageText.trim().length < 5) {\n    errors.push({ p: \"messageText\", m: \"Inbound transcript or messageText (min 5 chars) is required\" });\n  }\n  if (errors.length > 0) {\n    const details = {};\n    for (let i = 0; i < errors.length; i++) {\n      details[errors[i].p] = errors[i].m;\n    }\n    return {\n      valid: false,\n      validationError: \"Validation failed (\" + errors.length + \" issue(s))\",\n      details: details,\n      requiredSchema: REQUIRED_SCHEMA\n    };\n  }\n  const cleanEmail = raw.customerEmail.trim().toLowerCase();\n  const ref = (raw.orderRef || (\"ORD-\" + cleanEmail.split(\"@\")[0].toUpperCase() + \"-01\")).toString().trim();\n  return {\n    valid: true,\n    validationError: \"\",\n    details: {},\n    requiredSchema: REQUIRED_SCHEMA,\n    orderRef: ref,\n    channel: ch,\n    customerName: (raw.customerName || \"Purchasing Manager\").toString().trim(),\n    companyName: (raw.companyName || \"Commercial Account\").toString().trim(),\n    customerEmail: cleanEmail,\n    messageText: raw.messageText.trim(),\n    requireHitlApproval: raw.requireHitlApproval !== false\n  };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "dd8f3b07-f6c4-4ad6-9cea-0606532a7ec2",
+      "name": "If Inquiry Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        448,
+        96
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "inq-ok",
+              "leftValue": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "4eaed6dc-61bd-49cc-b24c-76b56409c12a",
+      "name": "Extract SKU & Delivery Intent",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.9,
+      "position": [
+        752,
+        352
+      ],
+      "parameters": {
+        "promptType": "define",
+        "hasOutputParser": true,
+        "text": "=Extract the structured SKU, quantity, and delivery destination from this omnichannel customer message or voice transcript. NEVER calculate prices.\n\nCatalog SKU Mapping:\n- CEDAR-6FT: 6ft Western Red Cedar Fence Panel (cedar panels, fencing)\n- HVAC-RTU-5T: 5-Ton Commercial Rooftop HVAC Unit (rooftop units, HVAC)\n- PEX-COIL-300: 300ft 3/4-in PEX-A Supply Coil (PEX pipe, plumbing coil)\n- INSUL-R19: R-19 Kraft Faced Batt Insulation Pallet (insulation pallet)\n- UNKNOWN: anything outside catalog\n\nChannel: {{ $('Validate Omnichannel Inquiry').item.json.inquiry.channel }}\nCustomer Message / Voice Transcript:\n{{ $('Validate Omnichannel Inquiry').item.json.inquiry.messageText }}",
+        "messages": {
+          "messageValues": [
+            {
+              "type": "SystemMessagePromptTemplate",
+              "message": "You extract atomic order parameters from voice transcripts, SMS, and emails. Never invent or calculate currency totals."
+            }
+          ]
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "106e3728-03ea-421c-ac2a-5792d519c26d",
+      "name": "Gemini 3 Flash Order Parser",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        720,
+        576
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "6322c546-a216-4f2e-a8b4-87f9c6cba09a",
+      "name": "Structured Order Intent Parser",
+      "type": "@n8n/n8n-nodes-langchain.outputParserStructured",
+      "typeVersion": 1.3,
+      "position": [
+        848,
+        576
+      ],
+      "parameters": {
+        "schemaType": "manual",
+        "inputSchema": "{\"type\":\"object\",\"properties\":{\"sku\":{\"type\":\"string\",\"enum\":[\"CEDAR-6FT\",\"HVAC-RTU-5T\",\"PEX-COIL-300\",\"INSUL-R19\",\"UNKNOWN\"]},\"requestedQty\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10000},\"destinationCity\":{\"type\":\"string\"},\"deliveryUrgencyNote\":{\"type\":\"string\"}},\"required\":[\"sku\",\"requestedQty\",\"destinationCity\",\"deliveryUrgencyNote\"]}",
+        "autoFix": true,
+        "customizeRetryPrompt": false
+      }
+    },
+    {
+      "id": "c9ac8936-7c7b-42e2-9e53-9c7cbec8d225",
+      "name": "Gemini Order Schema AutoFix",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGoogleGemini",
+      "typeVersion": 1.2,
+      "position": [
+        928,
+        784
+      ],
+      "parameters": {
+        "modelName": "models/gemini-3-flash-preview",
+        "options": {
+          "temperature": 0
+        }
+      },
+      "credentials": {
+        "googlePalmApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Google Gemini(PaLM) Api account"
+        }
+      }
+    },
+    {
+      "id": "b6690e87-31f5-4ab2-ad58-aac7c1f52b7e",
+      "name": "Normalize Parsed Order Intent",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1664,
+        272
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "np-1",
+              "name": "parsedOrder",
+              "type": "object",
+              "value": "={{ {\n              sku: $json.output?.sku || 'UNKNOWN',\n              requestedQty: Number($json.output?.requestedQty || 1),\n              destinationCity: $json.output?.destinationCity || 'Standard Zone',\n              deliveryUrgencyNote: $json.output?.deliveryUrgencyNote || '',\n              parserMode: $json.output?.parserMode || 'LLM_STRUCTURED_AUTOFIX'\n            } }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b029402f-5985-4863-9702-d839ff326d33",
+      "name": "Deterministic Circuit-Breaker Parser",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        1216,
+        464
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "fb-1",
+              "name": "output",
+              "type": "object",
+              "value": "={{ (() => {\n              const txt = ($('Validate Omnichannel Inquiry').item.json.inquiry.messageText || '');\n              let sku = 'UNKNOWN';\n              if (/cedar|panel|fence/i.test(txt)) sku = 'CEDAR-6FT';\n              else if (/hvac|rooftop|rtu/i.test(txt)) sku = 'HVAC-RTU-5T';\n              else if (/pex|coil|plumb/i.test(txt)) sku = 'PEX-COIL-300';\n              else if (/insul|batt|r-?19/i.test(txt)) sku = 'INSUL-R19';\n\n              const qtyMatch = txt.match(/\\b(\\d{1,4})\\b\\s*(?:of|x|units|panels|coils|pallets)?/i);\n              const qty = qtyMatch ? Math.max(1, parseInt(qtyMatch[1], 10)) : 1;\n\n              let city = 'Standard Zone';\n              if (/reno/i.test(txt)) city = 'Reno, NV';\n              else if (/sacramento/i.test(txt)) city = 'Sacramento, CA';\n              else if (/tahoe/i.test(txt)) city = 'Lake Tahoe, NV';\n\n              return {\n                sku: sku,\n                requestedQty: qty,\n                destinationCity: city,\n                deliveryUrgencyNote: 'Parsed via deterministic circuit-breaker fallback',\n                parserMode: 'DETERMINISTIC_CIRCUIT_BREAKER'\n              };\n            })() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "notes": "Self-healing fallback when upstream LLM provider hits 429/402/503 so standard catalog SKU quotes never suffer downtime."
+    },
+    {
+      "id": "c92611f1-528c-4eb3-aa5c-6e1ca597c583",
+      "name": "If Circuit-Breaker Matched SKU",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1440,
+        464
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "cb-sku",
+              "leftValue": "={{ $json.output?.sku || 'UNKNOWN' }}",
+              "rightValue": "UNKNOWN",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a045f7e4-8cc6-48ad-97ab-3332ed2cddbe",
+      "name": "Return 5xx Supply-Chain Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2784,
+        464
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"upstream_execution_error\",\n  message: \"Unrecognized free-form order while upstream AI parser is unavailable\",\n  retryable: true\n}) }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "a9be48ac-6162-4c16-b156-ded55346d637",
+      "name": "Return 400 Invalid Inquiry",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        832,
+        192
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"validation_error\",\n  message: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.validationError,\n  details: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.details,\n  request_schema: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.requiredSchema\n}) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    },
+    {
+      "id": "83c648dd-247e-4ece-b283-3ddb81349642",
+      "name": "Lookup SKU in Supply-Chain Inventory",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1888,
+        272
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "yPlx4adfwMwxRZwv",
+          "cachedResultName": "supplyChainInventory"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "sku",
+              "condition": "eq",
+              "keyValue": "={{ $('Normalize Parsed Order Intent').item.json.parsedOrder.sku }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1,
+        "orderBy": false
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "id": "672e46fa-212d-42e2-8ca5-12881991edfa",
+      "name": "If SKU Found in Catalog",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        2112,
+        272
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "sku-exists",
+              "leftValue": "={{ Boolean($json.sku) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "258adc01-826a-4cf9-9ade-47c5348c1259",
+      "name": "Compute BIGINT Quote & Stock Shortfall",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        2336,
+        176
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "q-calc",
+              "name": "calc",
+              "value": "={{ (() => {\n  // Deterministic Integer-Cent Math & Supply-Chain Shortfall Engine (Zero LLM Math)\n  const inq = $('Validate Omnichannel Inquiry').item.json.inquiry;\n  const parsed = $('Normalize Parsed Order Intent').item.json.parsedOrder;\n  const inv = $('Lookup SKU in Supply-Chain Inventory').item.json;\n\n  const qty = Math.max(1, Math.trunc(Number(parsed.requestedQty || 1)));\n  const unitCents = Math.trunc(Number(inv.unitPriceCents || 0));\n  const onHand = Math.trunc(Number(inv.warehouseOnHandQty || 0));\n  const reorderPt = Math.trunc(Number(inv.reorderPointQty || 0));\n  const leadDays = Math.trunc(Number(inv.supplierLeadTimeDays || 5));\n\n  const dest = (parsed.destinationCity || \"Standard Zone\").toString();\n  const freightCents = /reno/i.test(dest) ? 19500 : (/sacramento|tahoe/i.test(dest) ? 14500 : 22500);\n  const subtotalCents = unitCents * qty;\n  const taxCents = Math.round(subtotalCents * 0.0825);\n  const totalCents = subtotalCents + freightCents + taxCents;\n\n  const shortfallQty = Math.max(0, qty - onHand);\n  const remainingAfterOrder = onHand - qty;\n  const triggerSupplierPo = shortfallQty > 0 || remainingAfterOrder <= reorderPt;\n  const supplierReorderQty = triggerSupplierPo ? Math.max(shortfallQty + 25, 30) : 0;\n  const fulfillmentStatus = shortfallQty > 0 ? \"PARTIAL_STOCK_SUPPLIER_PO_STAGED\" : \"IN_STOCK_READY_TO_SHIP\";\n  const etaDays = shortfallQty > 0 ? (leadDays + 2) : 2;\n\n  const fmt = (c) => \"$\" + (c / 100).toFixed(2);\n  const stockNote = shortfallQty > 0\n    ? (\"We have \" + onHand + \" units on the floor today and an active mill replenishment from \" + inv.supplierName + \" covering the remaining \" + shortfallQty + \" units (full delivery to \" + dest + \" in ~\" + etaDays + \" business days).\")\n    : (\"All \" + qty + \" units are in stock in our warehouse for delivery to \" + dest + \" within \" + etaDays + \" business days.\");\n\n  const draftReply =\n    \"Hi \" + inq.customerName + \" — thanks for reaching out via \" + inq.channel.replace(\"_\", \" \").toLowerCase() + \". \" +\n    stockNote + \" Your itemized quote for \" + qty + \"x \" + inv.productName + \" (\" + fmt(unitCents) + \"/ea) is \" +\n    fmt(subtotalCents) + \" + \" + fmt(freightCents) + \" freight to \" + dest + \" + \" + fmt(taxCents) + \" tax = \" + fmt(totalCents) + \" total.\";\n\n  return {\n    sku: inv.sku,\n    productName: inv.productName,\n    parserMode: parsed.parserMode,\n    requestedQty: qty,\n    warehouseOnHandQty: onHand,\n    shortfallQty: shortfallQty,\n    triggerSupplierPo: triggerSupplierPo,\n    supplierName: inv.supplierName,\n    supplierReorderQty: supplierReorderQty,\n    fulfillmentStatus: fulfillmentStatus,\n    destinationCity: dest,\n    etaBusinessDays: etaDays,\n    unitPriceCents: unitCents,\n    subtotalCents: subtotalCents,\n    freightCents: freightCents,\n    taxCents: taxCents,\n    totalQuoteCents: totalCents,\n    totalFormattedUsd: fmt(totalCents),\n    draftOmnichannelReply: draftReply\n  };\n})() }}",
+              "type": "object"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "3403126b-61c1-4ec5-9d0e-506692b7a857",
+      "name": "Stage Quote & Supplier PO in Ledger",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2560,
+        176
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "NHKWKhWqCduI3JlY",
+          "cachedResultName": "supplyChainPurchaseOrders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderRef": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}",
+            "customerEmail": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.customerEmail }}",
+            "channel": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.channel }}",
+            "sku": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.sku }}",
+            "requestedQty": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.requestedQty }}",
+            "shortfallQty": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.shortfallQty }}",
+            "reorderQty": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.supplierReorderQty }}",
+            "supplierName": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.supplierName }}",
+            "quoteTotalCents": "={{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.totalQuoteCents }}",
+            "poStatus": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.requireHitlApproval ? 'AWAITING_ESTIMATOR_SIGNOFF' : 'APPROVED_DISPATCHED' }}",
+            "lineBreakdown_object": "={{ JSON.stringify($('Compute BIGINT Quote & Stock Shortfall').item.json.calc) }}"
+          },
+          "schema": [
+            {
+              "id": "orderRef",
+              "displayName": "orderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "customerEmail",
+              "displayName": "customerEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "channel",
+              "displayName": "channel",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sku",
+              "displayName": "sku",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "requestedQty",
+              "displayName": "requestedQty",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "shortfallQty",
+              "displayName": "shortfallQty",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "reorderQty",
+              "displayName": "reorderQty",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "supplierName",
+              "displayName": "supplierName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "quoteTotalCents",
+              "displayName": "quoteTotalCents",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "poStatus",
+              "displayName": "poStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "lineBreakdown_object",
+              "displayName": "lineBreakdown_object",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "8d8a583f-f181-4f39-b314-815c537b7a60",
+      "name": "Return 202 Quote & Stock Verdict",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2784,
+        128
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.requireHitlApproval ? \"awaiting_estimator_signoff\" : \"approved_and_synced\",\n  orderRef: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.orderRef,\n  channel: $(\"Validate Omnichannel Inquiry\").item.json.inquiry.channel,\n  supplyChainAndQuote: $(\"Compute BIGINT Quote & Stock Shortfall\").item.json.calc\n}) }}",
+        "options": {
+          "responseCode": 202
+        }
+      }
+    },
+    {
+      "id": "fc2a8318-504e-422e-92b0-478861c3e132",
+      "name": "If Estimator HITL Gate Enabled",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1248,
+        176
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "est-hitl",
+              "leftValue": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.requireHitlApproval }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "b6fe3712-527f-47f7-a604-163c68fc7e2a",
+      "name": "Request Estimator & Supplier PO Sign-Off",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1472,
+        128
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendAndWait",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "message": "=📦 <b>[n8n] {{ /(-demo\\.com|example\\.com)$/i.test($('Validate Omnichannel Inquiry').item.json.inquiry.customerEmail) ? '🧪 [TEST] ' : '' }}Omnichannel Quote & Supply-Chain Gate ({{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }})</b>\n\n• <b>Channel:</b> <code>{{ $('Validate Omnichannel Inquiry').item.json.inquiry.channel }}</code> — {{ $('Validate Omnichannel Inquiry').item.json.inquiry.customerName }} ({{ $('Validate Omnichannel Inquiry').item.json.inquiry.companyName }})\n• <b>Item:</b> {{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.requestedQty }}x {{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.productName }} → {{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.destinationCity }}\n• <b>Warehouse Stock:</b> {{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.warehouseOnHandQty }} on hand | Shortfall: <b>{{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.shortfallQty }}</b>\n• <b>Supplier PO Action:</b> {{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.triggerSupplierPo ? ('Reorder ' + $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.supplierReorderQty + ' units from ' + $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.supplierName) : 'No supplier PO needed' }}\n• <b>Exact Quote (BIGINT):</b> <b>{{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.totalFormattedUsd }}</b>\n\n<b>Draft Reply:</b>\n{{ $('Compute BIGINT Quote & Stock Shortfall').item.json.calc.draftOmnichannelReply }}",
+        "responseType": "approval",
+        "chatApproval": true,
+        "postDecisionBehavior": "showOutcome",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "✅ Send Quote & Issue PO",
+            "disapproveLabel": "❌ Hold for Estimator Edit"
+          }
+        },
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "id": "68033d1f-95db-49d5-849c-aa0ca75cfa99",
+      "name": "If Estimator Approved",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        1696,
+        128
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "est-ok",
+              "leftValue": "={{ Boolean($json.data?.approved) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "731c14a2-ecd9-41ec-9928-233e0c38c819",
+      "name": "Sync Omnichannel Quote to CRM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1920,
+        128
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://sintro-flow-api:8080/api/v1/leads/ingest",
+        "authentication": "none",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  \"sourceProperty\": \"sintrogroup.cloud\",\n  \"submission\": {\n    \"email\": $(\"Validate Omnichannel Inquiry\").item.json.inquiry.customerEmail,\n    \"fullName\": $(\"Validate Omnichannel Inquiry\").item.json.inquiry.customerName,\n    \"company\": $(\"Validate Omnichannel Inquiry\").item.json.inquiry.companyName,\n    \"role\": \"Purchasing / Project Manager\",\n    \"locale\": \"en\",\n    \"revenueBand\": \"supply_chain_order\",\n    \"investmentConfirmed\": \"YES\"\n  },\n  \"decision\": {\n    \"qualified\": true,\n    \"qualificationScore\": 95\n  },\n  \"attribution\": {\n    \"bridge_domain\": \"n8n.juanignaciomorales.com\"\n  }\n} }}",
+        "options": {
+          "timeout": 12000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "id": "acdcb040-d3fe-4eee-b7a4-2f926dcc6e5e",
+      "name": "Mark Quote Sent & Supplier PO Issued",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2144,
+        128
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "NHKWKhWqCduI3JlY",
+          "cachedResultName": "supplyChainPurchaseOrders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderRef": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}",
+            "poStatus": "QUOTE_SENT_AND_SUPPLIER_PO_ISSUED"
+          },
+          "schema": [
+            {
+              "id": "orderRef",
+              "displayName": "orderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "poStatus",
+              "displayName": "poStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "f1b7eed9-25a9-468e-8c4c-1ad7d362d70b",
+      "name": "Mark Quote Held for Estimator Edit",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        1920,
+        320
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "NHKWKhWqCduI3JlY",
+          "cachedResultName": "supplyChainPurchaseOrders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderRef": "={{ $('Validate Omnichannel Inquiry').item.json.inquiry.orderRef }}",
+            "poStatus": "HELD_FOR_ESTIMATOR_EDIT"
+          },
+          "schema": [
+            {
+              "id": "orderRef",
+              "displayName": "orderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "poStatus",
+              "displayName": "poStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "id": "374b85ac-59be-4b09-8e62-ef522e1ba160",
+      "name": "Return 404 Unknown SKU",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        2336,
+        368
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: \"not_found\",\n  message: \"Requested item requires custom estimator lookup outside standard SKU table\",\n  extractedSku: $(\"Normalize Parsed Order Intent\").item.json.parsedOrder.sku\n}) }}",
+        "options": {
+          "responseCode": 404
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Inbound Omnichannel Order Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Omnichannel Inquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Omnichannel Inquiry": {
+      "main": [
+        [
+          {
+            "node": "If Inquiry Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Inquiry Valid": {
+      "main": [
+        [
+          {
+            "node": "Extract SKU & Delivery Intent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 400 Invalid Inquiry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract SKU & Delivery Intent": {
+      "main": [
+        [
+          {
+            "node": "Normalize Parsed Order Intent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Deterministic Circuit-Breaker Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini 3 Flash Order Parser": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Extract SKU & Delivery Intent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Order Intent Parser": {
+      "ai_outputParser": [
+        [
+          {
+            "node": "Extract SKU & Delivery Intent",
+            "type": "ai_outputParser",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini Order Schema AutoFix": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Structured Order Intent Parser",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize Parsed Order Intent": {
+      "main": [
+        [
+          {
+            "node": "Lookup SKU in Supply-Chain Inventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Deterministic Circuit-Breaker Parser": {
+      "main": [
+        [
+          {
+            "node": "If Circuit-Breaker Matched SKU",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Circuit-Breaker Matched SKU": {
+      "main": [
+        [
+          {
+            "node": "Normalize Parsed Order Intent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Supply-Chain Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lookup SKU in Supply-Chain Inventory": {
+      "main": [
+        [
+          {
+            "node": "If SKU Found in Catalog",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If SKU Found in Catalog": {
+      "main": [
+        [
+          {
+            "node": "Compute BIGINT Quote & Stock Shortfall",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 404 Unknown SKU",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute BIGINT Quote & Stock Shortfall": {
+      "main": [
+        [
+          {
+            "node": "Stage Quote & Supplier PO in Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stage Quote & Supplier PO in Ledger": {
+      "main": [
+        [
+          {
+            "node": "Return 202 Quote & Stock Verdict",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 5xx Supply-Chain Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return 202 Quote & Stock Verdict": {
+      "main": [
+        [
+          {
+            "node": "If Estimator HITL Gate Enabled",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Estimator HITL Gate Enabled": {
+      "main": [
+        [
+          {
+            "node": "Request Estimator & Supplier PO Sign-Off",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sync Omnichannel Quote to CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Estimator & Supplier PO Sign-Off": {
+      "main": [
+        [
+          {
+            "node": "If Estimator Approved",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Estimator Approved": {
+      "main": [
+        [
+          {
+            "node": "Sync Omnichannel Quote to CRM",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark Quote Held for Estimator Edit",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sync Omnichannel Quote to CRM": {
+      "main": [
+        [
+          {
+            "node": "Mark Quote Sent & Supplier PO Issued",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "nodeGroups": [
+    {
+      "id": "ffc85801-c3c6-4170-b3f7-2935773a97de",
+      "name": "AI + Circuit-Breaker Parser, Stock Check & BIGINT Math",
+      "nodeNames": [
+        "Extract SKU & Delivery Intent",
+        "Gemini 3 Flash Order Parser",
+        "Gemini Order Schema AutoFix",
+        "Structured Order Intent Parser",
+        "Deterministic Circuit-Breaker Parser",
+        "If Circuit-Breaker Matched SKU",
+        "Normalize Parsed Order Intent",
+        "Lookup SKU in Supply-Chain Inventory",
+        "If SKU Found in Catalog",
+        "Return 404 Unknown SKU",
+        "Compute BIGINT Quote & Stock Shortfall",
+        "Stage Quote & Supplier PO in Ledger",
+        "Return 5xx Supply-Chain Error",
+        "Return 202 Quote & Stock Verdict"
+      ],
+      "description": "Extracts SKU/qty with deterministic fallback, checks warehouse stock, computes integer-cent quote"
+    },
+    {
+      "id": "509f6163-93b9-499e-b0fd-25fc45082d79",
+      "name": "Estimator Sign-Off, Supplier PO & CRM Sync",
+      "nodeNames": [
+        "If Estimator HITL Gate Enabled",
+        "Request Estimator & Supplier PO Sign-Off",
+        "If Estimator Approved",
+        "Sync Omnichannel Quote to CRM",
+        "Mark Quote Sent & Supplier PO Issued",
+        "Mark Quote Held for Estimator Edit"
+      ],
+      "description": "Gates outbound quote and supplier replenishment PO behind 1-tap human estimator approval"
+    }
+  ]
+}

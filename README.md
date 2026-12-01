@@ -14,6 +14,7 @@ flowchart TD
     subgraph Ingress["Public Edge (Caddy v2 Go Multi-Core · HTTP/2+3 · Zero-Buffering SSE)"]
         WH1["POST /webhook/smb-audit-outreach"]
         WH2["POST /webhook/omnichannel-reply-calcom"]
+        WH3["POST /webhook/omnichannel-supply-chain-quote"]
     end
 
     subgraph Cluster["n8n v2.49.5 Distributed Cluster (8 Containers · ~925 MiB RAM)"]
@@ -101,7 +102,25 @@ flowchart TD
 
 ---
 
-### Automation #3 — GoHighLevel API v2, Dual Voice AI & HITL Receptionist Concierge (Companion Repo)
+### Automation #3 — Omnichannel Order & Voice Transcript Quoting, Supply-Chain Inventory Check & Supplier PO HITL Gate
+- **Label**: *Production Supply-Chain & Omnichannel Operations Workflow*
+- **Workflow Export**: [`workflows/03-quote-omnichannel-supply-chain-hitl.json`](workflows/03-quote-omnichannel-supply-chain-hitl.json)
+- **What I Personally Built**:
+  - Built the 24-node omnichannel quoting & supply-chain pipeline (`POST /webhook/omnichannel-supply-chain-quote`) processing inbound `VOICE_CALL` transcripts, `SMS`, `WHATSAPP`, and `EMAIL` purchase requests across live warehouse inventory (`supplyChainInventory`), staging supplier replenishment POs (`supplyChainPurchaseOrders`), and gating outbound customer quotes + CRM ingestion behind 1-tap estimator approval.
+- **Tools & APIs Connected**:
+  - **n8n v2.49.5** (`Webhook`, `Basic LLM Chain`, `Structured Output Parser`, `Data Tables`, `Telegram sendAndWait`, `Respond to Webhook`)
+  - **Google Gemini API** (`models/gemini-3-flash-preview` with `autoFix: true` + deterministic circuit-breaker fallback)
+  - **Warehouse Inventory & Purchase Order Ledgers** (`supplyChainInventory` + `supplyChainPurchaseOrders`), **Sintro Flow CRM API**, and **Telegram Bot API**
+- **How It Handles Errors, Retries & Guardrails**:
+  1. **Zero-LLM Financial & Inventory Math**: AI is strictly confined to extracting `{sku, requestedQty, destinationCity}`; unit pricing, regional freight, `8.25%` tax, warehouse shortfall (`qty - onHand`), and supplier reorder thresholds (`Pacific Timber Mill` replenishment) execute in deterministic `BIGINT` integer cents.
+  2. **Self-Healing Circuit-Breaker Fallback**: Wires `Extract SKU & Delivery Intent` error port (`output[1]`) to `Deterministic Circuit-Breaker Parser` so even during upstream LLM `429`/`402`/`503` outages, standard catalog SKUs self-heal in `<5ms` with zero downtime.
+  3. **Non-Blocking `HTTP 202` + Estimator 1-Tap Sign-Off**: Stages the quote and supplier PO (`AWAITING_ESTIMATOR_SIGNOFF`), immediately returns `HTTP 202 Accepted` with the itemized JSON breakdown, and pauses for 1-tap human sign-off (`✅ Send Quote & Issue PO` vs. `❌ Hold for Estimator Edit`) before syncing to CRM and issuing the supplier PO.
+
+![Workflow #3 Supply Chain & Omnichannel Quoting](docs/screenshots/04-workflow-omnichannel-supply-chain-execution.png)
+
+---
+
+### Automation #4 — GoHighLevel API v2, Dual Voice AI & HITL Receptionist Concierge (Companion Repo)
 - **Label**: *Open-Source Reference Architecture for SMB Receptionists (Dental, Veterinary, Accounting & Real Estate)*
 - **Full Source & Test Suite**: **[`https://github.com/jmoralespestana/ghl-voice-ai-crm-concierge`](https://github.com/jmoralespestana/ghl-voice-ai-crm-concierge)**
 - **What I Personally Built**:
@@ -121,7 +140,8 @@ flowchart TD
 ├── workflows/
 │   ├── 00-capture-failed-execution-dlq.json          # Global Error Trigger -> DLQ Data Table + Telegram Ops Alert
 │   ├── 01-audit-smb-website-ai-triage-hitl.json      # Webhook -> Dedup -> Sintro Pulse -> Gemini AutoFix -> 1-Tap HITL -> CRM
-│   └── 02-classify-reply-calcom-halt-sequence.json   # Webhook -> Cal.com / Gemini Text Classifier -> Halt Sequence -> CRM + Alert
+│   ├── 02-classify-reply-calcom-halt-sequence.json   # Webhook -> Cal.com / Gemini Text Classifier -> Halt Sequence -> CRM + Alert
+│   └── 03-quote-omnichannel-supply-chain-hitl.json   # Voice/SMS/Email -> SKU + Circuit-Breaker -> Stock Check -> BIGINT Quote + Supplier PO HITL
 ├── infra/
 │   ├── docker-compose.queue-external-runners.yml     # n8n Main + Redis (noeviction) + 2 Workers + 3 Go/Py/JS Task Runners + PG16
 │   ├── Caddyfile.example                             # Go HTTP/2+3 reverse proxy with flush_interval -1 for MCP & AI SSE

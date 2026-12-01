@@ -54,3 +54,16 @@ curl -sS -i -X POST "${BASE_URL}/webhook/omnichannel-reply-calcom" \
     "contactName": "Dr. Sarah Miller",
     "bookingStartTime": "2026-12-03T15:00:00-05:00"
   }'
+
+echo -e "\n\n=== 6. Workflow #3: Omnichannel Voice Transcript -> Stock Check + BIGINT Quote + Supplier PO HITL ==="
+curl -sS -i -X POST "${BASE_URL}/webhook/omnichannel-supply-chain-quote" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "orderRef": "ORD-RENO-2042",
+    "channel": "VOICE_CALL",
+    "customerName": "Mark Reynolds",
+    "companyName": "Reynolds Custom Fencing LLC",
+    "customerEmail": "mark@reynoldsfencing-demo.com",
+    "messageText": "Hey, calling to order 40 of the 6ft Western Red Cedar fence panels delivered to our job site in Reno next week — do you have stock and what is our exact total?",
+    "requireHitlApproval": true
+  }'
