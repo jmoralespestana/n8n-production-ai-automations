@@ -138,10 +138,11 @@ flowchart TD
 
 ```text
 ├── workflows/
-│   ├── 00-capture-failed-execution-dlq.json          # Global Error Trigger -> DLQ Data Table + Telegram Ops Alert
-│   ├── 01-audit-smb-website-ai-triage-hitl.json      # Webhook -> Dedup -> Sintro Pulse -> Gemini AutoFix -> 1-Tap HITL -> CRM
-│   ├── 02-classify-reply-calcom-halt-sequence.json   # Webhook -> Cal.com / Gemini Text Classifier -> Halt Sequence -> CRM + Alert
-│   └── 03-quote-omnichannel-supply-chain-hitl.json   # Voice/SMS/Email -> SKU + Circuit-Breaker -> Stock Check -> BIGINT Quote + Supplier PO HITL
+│   ├── 00-capture-failed-execution-dlq.json            # Global Error Trigger -> DLQ Data Table + Telegram Ops Alert
+│   ├── 01-audit-smb-website-ai-triage-hitl.json        # Webhook -> Dedup -> Sintro Pulse -> Gemini AutoFix -> 1-Tap HITL -> CRM
+│   ├── 02-classify-reply-calcom-halt-sequence.json     # Webhook -> Cal.com / Gemini Text Classifier -> Halt Sequence -> CRM + Alert
+│   ├── 03-quote-omnichannel-supply-chain-hitl.json     # Voice/SMS/Email -> SKU + Circuit-Breaker -> Stock Check -> BIGINT Quote + Supplier PO HITL
+│   └── 04-sync-delivery-reservation-supply-card-pay.json # Live ERP Event Bus (#DLV Soft-Reserve -> #SUP Supply Hold -> Card Pay -> Dispatch)
 ├── infra/
 │   ├── docker-compose.queue-external-runners.yml     # n8n Main + Redis (noeviction) + 2 Workers + 3 Go/Py/JS Task Runners + PG16
 │   ├── Caddyfile.example                             # Go HTTP/2+3 reverse proxy with flush_interval -1 for MCP & AI SSE

@@ -1,0 +1,457 @@
+{
+  "name": "Sync delivery reservation, inbound supply hold, and card payment",
+  "description": "Persists real-time ERP delivery soft-reservations, inbound supply-line holds, card payment confirmations, and truck dispatches from Apex Industrial Supply (:8095) into apexDeliveryLedger and alerts Ops.",
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "dlq-global-error-handler"
+  },
+  "tags": [
+    {
+      "name": "sintro"
+    },
+    {
+      "name": "supply-chain"
+    },
+    {
+      "name": "omnichannel"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "2b4e7b9f-3854-4a66-b376-64708a9774a9",
+      "name": "Inbound Delivery Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "multipleMethods": false,
+        "httpMethod": "POST",
+        "path": "apex-delivery-event",
+        "authentication": "none",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "f2478275-e924-49ae-b948-c7abfe2cb7bb",
+      "name": "Validate Delivery Event",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.5,
+      "position": [
+        272,
+        320
+      ],
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "ev-1",
+              "name": "ev",
+              "type": "object",
+              "value": "={{ (() => {\n  // Validate inbound ERP delivery, supply-line reservation, or card checkout event\n  const raw = $json.body ?? $json ?? {};\n  const errors = [];\n  const allowedEvents = [\n    'DELIVERY_SOFT_RESERVED',\n    'INBOUND_SUPPLY_RESERVED',\n    'CARD_PAYMENT_CONFIRMED',\n    'TRUCK_DISPATCHED'\n  ];\n  const REQUIRED_SCHEMA = {\n    type: 'object',\n    properties: {\n      deliveryCode: { type: 'string', description: 'Unique delivery order code (e.g. DLV-10421)' },\n      customerEmail: { type: 'string', description: 'Customer email for checkout & confirmation' },\n      customerName: { type: 'string', description: 'Customer or contractor name' },\n      eventType: { type: 'string', enum: allowedEvents },\n      deliveryStatus: { type: 'string' },\n      scheduledWindow: { type: 'string' },\n      inboundSupplyRef: { type: 'string' },\n      totalAmountCents: { type: 'number' },\n      ghlContactId: { type: 'string' },\n      notifyTelegram: { type: 'boolean' },\n      items: { type: 'array' }\n    },\n    required: ['deliveryCode', 'customerEmail', 'eventType']\n  };\n  if (typeof raw.deliveryCode !== 'string' || raw.deliveryCode.trim().length < 4) {\n    errors.push({ p: 'deliveryCode', m: 'Valid deliveryCode (e.g. DLV-10421) is required' });\n  }\n  if (typeof raw.customerEmail !== 'string' || !/^\\S+@\\S+\\.\\S+$/.test(raw.customerEmail.trim())) {\n    errors.push({ p: 'customerEmail', m: 'Valid customerEmail is required' });\n  }\n  const evType = (raw.eventType || '').toString().trim().toUpperCase();\n  if (allowedEvents.indexOf(evType) === -1) {\n    errors.push({ p: 'eventType', m: 'Must be one of: ' + allowedEvents.join(', ') });\n  }\n  if (errors.length > 0) {\n    const details = {};\n    for (let i = 0; i < errors.length; i++) {\n      details[errors[i].p] = errors[i].m;\n    }\n    return {\n      valid: false,\n      validationError: 'Validation failed (' + errors.length + ' issue(s))',\n      details: details,\n      requiredSchema: REQUIRED_SCHEMA\n    };\n  }\n  const cents = Math.max(0, Math.trunc(Number(raw.totalAmountCents || 0)));\n  return {\n    valid: true,\n    validationError: '',\n    details: {},\n    requiredSchema: REQUIRED_SCHEMA,\n    deliveryCode: raw.deliveryCode.trim().toUpperCase(),\n    customerEmail: raw.customerEmail.trim().toLowerCase(),\n    customerName: (raw.customerName || 'Commercial Contractor').toString().trim(),\n    eventType: evType,\n    deliveryStatus: (raw.deliveryStatus || evType).toString().trim(),\n    scheduledWindow: (raw.scheduledWindow || 'TBD').toString().trim(),\n    inboundSupplyRef: (raw.inboundSupplyRef || 'NONE').toString().trim(),\n    totalAmountCents: cents,\n    totalUsdFormatted: '$' + (cents / 100).toFixed(2),\n    ghlContactId: (raw.ghlContactId || 'pending').toString().trim(),\n    notifyTelegram: raw.notifyTelegram === true,\n    itemsSummaryJson: JSON.stringify(Array.isArray(raw.items) ? raw.items : [])\n  };\n})() }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "46e8bbcd-d7ef-4112-b137-077266b5133b",
+      "name": "If Event Payload Valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        496,
+        320
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "ev-valid-chk",
+              "leftValue": "={{ $('Validate Delivery Event').item.json.ev.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "44a08124-5d26-449c-8902-f86dd3fa632a",
+      "name": "Upsert Delivery in ERP Ledger",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        224
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "wWh2vB6cUKPXalUz",
+          "cachedResultName": "apexDeliveryLedger"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "deliveryCode",
+              "condition": "eq",
+              "keyValue": "={{ $('Validate Delivery Event').item.json.ev.deliveryCode }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "deliveryCode": "={{ $('Validate Delivery Event').item.json.ev.deliveryCode }}",
+            "customerEmail": "={{ $('Validate Delivery Event').item.json.ev.customerEmail }}",
+            "customerName": "={{ $('Validate Delivery Event').item.json.ev.customerName }}",
+            "eventType": "={{ $('Validate Delivery Event').item.json.ev.eventType }}",
+            "deliveryStatus": "={{ $('Validate Delivery Event').item.json.ev.deliveryStatus }}",
+            "scheduledWindow": "={{ $('Validate Delivery Event').item.json.ev.scheduledWindow }}",
+            "inboundSupplyRef": "={{ $('Validate Delivery Event').item.json.ev.inboundSupplyRef }}",
+            "totalAmountCents": "={{ $('Validate Delivery Event').item.json.ev.totalAmountCents }}",
+            "ghlContactId": "={{ $('Validate Delivery Event').item.json.ev.ghlContactId }}",
+            "itemsSummary_object": "={{ $('Validate Delivery Event').item.json.ev.itemsSummaryJson }}"
+          },
+          "schema": [
+            {
+              "id": "deliveryCode",
+              "displayName": "deliveryCode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "customerEmail",
+              "displayName": "customerEmail",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "customerName",
+              "displayName": "customerName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "eventType",
+              "displayName": "eventType",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "deliveryStatus",
+              "displayName": "deliveryStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "scheduledWindow",
+              "displayName": "scheduledWindow",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "inboundSupplyRef",
+              "displayName": "inboundSupplyRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "totalAmountCents",
+              "displayName": "totalAmountCents",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": false
+            },
+            {
+              "id": "ghlContactId",
+              "displayName": "ghlContactId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "itemsSummary_object",
+              "displayName": "itemsSummary_object",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": false
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "8d621d71-4f24-4997-9450-60d3e7e5eb34",
+      "name": "Return 200 Delivery Synced",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        944,
+        128
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  status: 'synced_to_n8n',\n  executionId: $execution.id,\n  deliveryCode: $('Validate Delivery Event').item.json.ev.deliveryCode,\n  eventType: $('Validate Delivery Event').item.json.ev.eventType,\n  deliveryStatus: $('Validate Delivery Event').item.json.ev.deliveryStatus,\n  inboundSupplyRef: $('Validate Delivery Event').item.json.ev.inboundSupplyRef,\n  totalUsd: $('Validate Delivery Event').item.json.ev.totalUsdFormatted,\n  ledgerRowId: $('Upsert Delivery in ERP Ledger').item.json.id\n}) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "cabb63e2-bfe0-4183-b40e-19b1bf531003",
+      "name": "If Notify Ops Telegram",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.4,
+      "position": [
+        800,
+        128
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "tg-flag",
+              "leftValue": "={{ $('Validate Delivery Event').item.json.ev.notifyTelegram }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7e099060-2fd4-4eba-99c8-f4a5cb6fd7f3",
+      "name": "Send Warehouse & Billing Ops Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1024,
+        128
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "=📦 <b>[Apex Industrial Supply · n8n] 🧪 [DEMO] {{ $('Validate Delivery Event').item.json.ev.eventType }}</b>\n\n• <b>Delivery:</b> <code>{{ $('Validate Delivery Event').item.json.ev.deliveryCode }}</code> ({{ $('Validate Delivery Event').item.json.ev.deliveryStatus }})\n• <b>Customer:</b> {{ $('Validate Delivery Event').item.json.ev.customerName }} ({{ $('Validate Delivery Event').item.json.ev.customerEmail }})\n• <b>Window:</b> {{ $('Validate Delivery Event').item.json.ev.scheduledWindow }}\n• <b>Inbound Supply Line:</b> <code>{{ $('Validate Delivery Event').item.json.ev.inboundSupplyRef }}</code>\n• <b>Total (BIGINT):</b> <b>{{ $('Validate Delivery Event').item.json.ev.totalUsdFormatted }}</b>\n• <b>GHL Contact ID:</b> <code>{{ $('Validate Delivery Event').item.json.ev.ghlContactId }}</code>",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "telegramApi": {
+          "id": "REDACTED_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "id": "c7502274-5302-4fb2-bf88-1f283284b367",
+      "name": "Return 502 Ledger Write Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        944,
+        320
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: 'upstream_ledger_error',\n  message: 'Failed to persist delivery state into n8n Data Table',\n  retryable: true\n}) }}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "5c171736-96d9-4a56-83bf-432b6d5863fc",
+      "name": "Return 400 Invalid Event",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        720,
+        416
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({\n  error: 'validation_error',\n  message: $('Validate Delivery Event').item.json.ev.validationError,\n  details: $('Validate Delivery Event').item.json.ev.details,\n  request_schema: $('Validate Delivery Event').item.json.ev.requiredSchema\n}) }}",
+        "options": {
+          "responseCode": 400
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Inbound Delivery Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate Delivery Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Delivery Event": {
+      "main": [
+        [
+          {
+            "node": "If Event Payload Valid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Event Payload Valid": {
+      "main": [
+        [
+          {
+            "node": "Upsert Delivery in ERP Ledger",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 400 Invalid Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Delivery in ERP Ledger": {
+      "main": [
+        [
+          {
+            "node": "Return 200 Delivery Synced",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return 502 Ledger Write Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return 200 Delivery Synced": {
+      "main": [
+        [
+          {
+            "node": "If Notify Ops Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Notify Ops Telegram": {
+      "main": [
+        [
+          {
+            "node": "Send Warehouse & Billing Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "nodeGroups": [
+    {
+      "id": "44c73dc4-1d26-4616-84d6-07f1b452855e",
+      "name": "Validate & Persist Delivery Ledger",
+      "nodeNames": [
+        "Validate Delivery Event",
+        "If Event Payload Valid",
+        "Return 400 Invalid Event",
+        "Upsert Delivery in ERP Ledger",
+        "Return 502 Ledger Write Error",
+        "Return 200 Delivery Synced"
+      ],
+      "description": "Validates delivery/supply-line payload, upserts apexDeliveryLedger, and returns HTTP 200/400/502"
+    },
+    {
+      "id": "c7e8944c-df2d-4436-aa6e-a331336720d8",
+      "name": "Ops & Warehouse Alert Routing",
+      "nodeNames": [
+        "If Notify Ops Telegram",
+        "Send Warehouse & Billing Ops Alert"
+      ],
+      "description": "Dispatches asynchronous warehouse & card-checkout ops alerts to Telegram after HTTP 200"
+    }
+  ]
+}
